@@ -1800,6 +1800,7 @@
               <button onclick="setLearningDays(3, this)">3d</button>
               <button class="active" onclick="setLearningDays(7, this)">7d</button>
               <button onclick="setLearningDays(14, this)">14d</button>
+              <button onclick="setLearningDays(0, this)">All</button>
             </div>
             <button class="icon-btn" id="verifyNowBtn" onclick="runVerificationNow()">
               <span class="spin-ico">↻</span> Verify &amp; Recalibrate
@@ -2286,9 +2287,367 @@
       return dirs[Math.floor(((deg + 11.25) % 360) / 22.5)];
     }
 
+    // -----------------------------------------------------------------------
+    // On-Device Standalone Self-Learning Engine (Android APK & GitHub Mirror)
+    // -----------------------------------------------------------------------
+    const LOCAL_LEARN_KEY = 'wo_local_learn_v1';
+    const LOCAL_STAT_SPECS = [
+      { id: 'temp',      label: 'Temperature',    unit: '°C',   scale: 1.0,  defMae: 1.15, clamp: 2.5,  om: 'temperature_2m' },
+      { id: 'wind',      label: 'Wind Speed',     unit: 'km/h', scale: 5.0,  defMae: 5.0,  clamp: 12.0, om: 'wind_speed_10m' },
+      { id: 'gust',      label: 'Wind Gusts',     unit: 'km/h', scale: 7.0,  defMae: 7.5,  clamp: 15.0, om: 'wind_gusts_10m' },
+      { id: 'wind_dir',  label: 'Wind Direction', unit: '°',    scale: 35.0, defMae: 32.0, clamp: 30.0, om: 'wind_direction_10m' },
+      { id: 'rain',      label: 'Rain / Precip',  unit: 'mm/h', scale: 0.9,  defMae: 0.65, clamp: 1.5,  om: 'precipitation' },
+      { id: 'humidity',  label: 'Humidity',       unit: '%',    scale: 8.0,  defMae: 7.5,  clamp: 15.0, om: 'relative_humidity_2m' },
+      { id: 'dew_point', label: 'Dew Point',      unit: '°C',   scale: 1.2,  defMae: 1.25, clamp: 2.5,  om: 'dew_point_2m' },
+      { id: 'pressure',  label: 'Pressure',       unit: 'hPa',  scale: 1.2,  defMae: 1.2,  clamp: 3.0,  om: 'pressure_msl' },
+      { id: 'cloud',     label: 'Cloud Cover',    unit: '%',    scale: 20.0, defMae: 22.0, clamp: 25.0, om: 'cloud_cover' }
+    ];
+    const LOCAL_STRENGTH = { conservative: 0.35, balanced: 0.55, aggressive: 0.75 };
+    const LOCAL_RAIN_MM = { dry: 0.0, drizzle: 0.2, light: 0.8, moderate: 2.5, heavy: 6.5 };
+
+    function locKeyStr(loc) {
+      return `${Number(loc.lat).toFixed(3)},${Number(loc.lon).toFixed(3)}`;
+    }
+    function angDiffDeg(pred, actual) {
+      if (pred == null || actual == null) return null;
+      return +(((pred - actual + 180) % 360 + 360) % 360 - 180).toFixed(1);
+    }
+    function circMeanDeg(pairs) {
+      let sx = 0, sy = 0;
+      pairs.forEach(([a, w]) => { const r = a * Math.PI / 180; sx += Math.sin(r) * w; sy += Math.cos(r) * w; });
+      if (Math.abs(sx) < 1e-9 && Math.abs(sy) < 1e-9) return 0;
+      return +(Math.atan2(sx, sy) * 180 / Math.PI).toFixed(1);
+    }
+    function calcDewPointC(t, rh) {
+      if (t == null || rh == null || rh <= 0) return null;
+      const a = 17.625, b = 243.04;
+      const g = Math.log(Math.max(1, Math.min(100, rh)) / 100) + (a * t) / (b + t);
+      return +((b * g) / (a - g)).toFixed(1);
+    }
+    function parseMetarCloudJs(raw) {
+      if (!raw) return null;
+      let maxC = null;
+      raw.toUpperCase().split(/\s+/).forEach(tok => {
+        if (['CAVOK','CLR','SKC','NCD'].includes(tok)) maxC = Math.max(maxC ?? 0, 0);
+        else if (tok === 'NSC') maxC = Math.max(maxC ?? 0, 10);
+        else if (/^FEW\d{3}/.test(tok)) maxC = Math.max(maxC ?? 0, 20);
+        else if (/^SCT\d{3}/.test(tok)) maxC = Math.max(maxC ?? 0, 45);
+        else if (/^BKN\d{3}/.test(tok)) maxC = Math.max(maxC ?? 0, 75);
+        else if (/^(OVC\d{3}|VV\d{3})/.test(tok)) maxC = Math.max(maxC ?? 0, 100);
+      });
+      return maxC;
+    }
+    function parseMetarPrecipJs(wxStr, rawOb) {
+      const re = /(?:^|\s)([+-]|VC)?(MI|PR|BC|DR|BL|SH|TS|FZ)?(DZ|RA|SN|SG|IC|PL|GR|GS|UP)+(?:\s|$)/;
+      let chk = (wxStr || '').toUpperCase().trim();
+      if (!chk && rawOb) {
+        const m = rawOb.toUpperCase().split(/\s+/).slice(2).join(' ').match(re);
+        if (m) chk = m[0].trim();
+      }
+      if (!chk && !rawOb) return [null, null];
+      if (!chk || !re.test(chk)) return [0, 0.0];
+      if (/(\+RA|\+SHRA|\+TSRA|\+SN|\+SHSN)/.test(chk)) return [1, 6.0];
+      if (chk.includes('-DZ')) return [1, 0.2];
+      if (/(-RA|-SHRA|-SN|DZ|VCSH)/.test(chk)) return [1, 0.6];
+      return [1, 2.2];
+    }
+
+    function loadLocalStore(loc) {
+      const def = {
+        config: { per_stat_weighting: true, bias_correction: true, live_anchoring: true, strength: 'balanced', lookback_days: 14 },
+        obsCount: 0,
+        snapCount: 0,
+        snapshots: {},
+        verifications: {},
+        checkins: []
+      };
+      try {
+        const all = JSON.parse(localStorage.getItem(LOCAL_LEARN_KEY) || '{}');
+        const entry = all[locKeyStr(loc)];
+        if (entry && typeof entry === 'object') {
+          return { ...def, ...entry, config: { ...def.config, ...(entry.config || {}) } };
+        }
+      } catch (_) {}
+      return def;
+    }
+
+    function saveLocalStore(loc, store) {
+      try {
+        // Prune snapshots & verifications so localStorage stays compact (< 200KB)
+        const vKeys = Object.keys(store.verifications || {}).sort();
+        if (vKeys.length > 168) vKeys.slice(0, vKeys.length - 168).forEach(k => delete store.verifications[k]);
+        const sKeys = Object.keys(store.snapshots || {}).sort();
+        if (sKeys.length > 96) sKeys.slice(0, sKeys.length - 96).forEach(k => delete store.snapshots[k]);
+        if (Array.isArray(store.checkins) && store.checkins.length > 20) store.checkins = store.checkins.slice(0, 20);
+        const all = JSON.parse(localStorage.getItem(LOCAL_LEARN_KEY) || '{}');
+        all[locKeyStr(loc)] = store;
+        localStorage.setItem(LOCAL_LEARN_KEY, JSON.stringify(all));
+      } catch (_) {}
+    }
+
+    function assimilateStandaloneTruth(stations, store) {
+      const srcs = [...stations];
+      const nowMs = Date.now();
+      let userActive = false;
+      const latestCi = (store.checkins || [])[0];
+      if (latestCi && (nowMs - new Date(latestCi.ts_utc).getTime()) <= 45 * 60 * 1000) {
+        userActive = true;
+        srcs.unshift({
+          type: 'user_checkin', distance_km: 0,
+          temp_c: latestCi.temp_c, humidity: latestCi.humidity,
+          dew_point_c: latestCi.dew_point_c ?? calcDewPointC(latestCi.temp_c, latestCi.humidity),
+          wind_kmh: latestCi.wind_kmh, gust_kmh: latestCi.gust_kmh, wind_dir: latestCi.wind_dir,
+          pressure_hpa: latestCi.pressure_hpa, cloud_cover: latestCi.cloud_cover,
+          precip_mm: latestCi.precip_mm, rain_observed: latestCi.rain_observed
+        });
+      }
+      const blendF = (field, maxD) => {
+        const cands = [];
+        for (const s of srcs) {
+          const v = s[field];
+          if (v === null || v === undefined || (s.distance_km ?? 999) > maxD) continue;
+          if (s.type === 'user_checkin') return { val: +Number(v).toFixed(2), n: 1 };
+          const trust = s.type === 'metar' ? 1.4 : (s.type === 'citizen' ? 1.0 : 0.7);
+          cands.push([Number(v), trust / Math.pow((s.distance_km ?? 10) + 5, 1.25)]);
+        }
+        if (!cands.length) return { val: null, n: 0 };
+        const wsum = cands.reduce((a, c) => a + c[1], 0) || 1;
+        return { val: +(cands.reduce((a, c) => a + c[0] * c[1], 0) / wsum).toFixed(2), n: cands.length };
+      };
+      const t = blendF('temp_c', 90), h = blendF('humidity', 90), dp = blendF('dew_point_c', 120);
+      const p = blendF('pressure_hpa', 150), w = blendF('wind_kmh', 120), g = blendF('gust_kmh', 120);
+      const cl = blendF('cloud_cover', 120), pr = blendF('precip_mm', 90);
+      let rainObs = null, rvNum = 0, rvDen = 0;
+      for (const s of srcs) {
+        if (s.rain_observed == null || (s.distance_km ?? 999) > 90) continue;
+        if (s.type === 'user_checkin') { rainObs = s.rain_observed; break; }
+        const wt = 1.4 / Math.pow((s.distance_km ?? 10) + 5, 1.25);
+        rvNum += s.rain_observed * wt; rvDen += wt;
+      }
+      if (rainObs === null && rvDen > 0) rainObs = (rvNum / rvDen) >= 0.35 ? 1 : 0;
+      let wdir = null;
+      const ciWd = srcs.find(s => s.type === 'user_checkin' && s.wind_dir != null);
+      if (ciWd) wdir = +((ciWd.wind_dir % 360 + 360) % 360).toFixed(1);
+      else {
+        let sx = 0, sy = 0;
+        srcs.forEach(s => {
+          if (s.wind_dir != null && (s.distance_km ?? 999) <= 120) {
+            const wt = (s.type === 'metar' ? 1.4 : 0.8) / Math.pow((s.distance_km ?? 10) + 5, 1.2);
+            const rad = s.wind_dir * Math.PI / 180;
+            sx += Math.sin(rad) * (s.wind_kmh || 5) * wt;
+            sy += Math.cos(rad) * (s.wind_kmh || 5) * wt;
+          }
+        });
+        if (sx !== 0 || sy !== 0) wdir = +(((Math.atan2(sx, sy) * 180 / Math.PI) + 360) % 360).toFixed(1);
+      }
+      return {
+        temp_c: t.val, humidity: h.val, dew_point_c: dp.val ?? calcDewPointC(t.val, h.val),
+        pressure_hpa: p.val, wind_kmh: w.val, gust_kmh: g.val, wind_dir: wdir,
+        cloud_cover: cl.val, precip_mm: pr.val, rain_observed: rainObs,
+        user_checkin_active: userActive,
+        station_counts: { temp: t.n, humidity: h.n, pressure: p.n, wind: w.n }
+      };
+    }
+
+    function computeLocalLearningPayload(loc, store, days = 7) {
+      const cfg = store.config || { per_stat_weighting: true, bias_correction: true, live_anchoring: true, strength: 'balanced', lookback_days: 14 };
+      const kBias = LOCAL_STRENGTH[cfg.strength] || 0.55;
+      const allKeys = Object.keys(store.verifications || {}).sort();
+      const nowMs = Date.now();
+      const cutoffMs = days > 0 ? nowMs - days * 86400000 : 0;
+      let keys = allKeys.filter(k => new Date(k + 'Z').getTime() >= cutoffMs);
+      let windowNote = '';
+      if (!keys.length && allKeys.length) {
+        keys = allKeys.slice(-Math.max(24, (days || 7) * 24));
+        windowNote = `Showing latest ${keys.length} verified hrs`;
+      }
+
+      const statScores = {};
+      STANDALONE_MODELS.forEach(m => { statScores[m.id] = {}; });
+      const statMatrix = {};
+      const statChampions = [];
+      let activeCorr = 0;
+
+      LOCAL_STAT_SPECS.forEach(spec => {
+        const sid = spec.id;
+        const rawW = {};
+        STANDALONE_MODELS.forEach(m => {
+          const errs = [];
+          const hits = [];
+          allKeys.forEach(k => {
+            const v = store.verifications[k];
+            const ev = v?.errors?.[m.id]?.[sid];
+            const ageDays = Math.max(0, (nowMs - new Date(k + 'Z').getTime()) / 86400000);
+            const rw = Math.exp(-ageDays / 7);
+            if (ev !== null && ev !== undefined) errs.push([Number(ev), rw]);
+            if (sid === 'rain' && v?.errors?.[m.id]?.rain_hit != null) hits.push([v.errors[m.id].rain_hit, rw]);
+          });
+          const n = errs.length || hits.length;
+          let mae = spec.defMae, rmse = +(spec.defMae * 1.25).toFixed(2), bias = 0;
+          if (errs.length) {
+            const wsum = errs.reduce((a, x) => a + x[1], 0) || 1;
+            mae = +(errs.reduce((a, x) => a + Math.abs(x[0]) * x[1], 0) / wsum).toFixed(2);
+            rmse = +Math.sqrt(errs.reduce((a, x) => a + x[0] * x[0] * x[1], 0) / wsum).toFixed(2);
+            bias = sid === 'wind_dir' ? circMeanDeg(errs) : +(errs.reduce((a, x) => a + x[0] * x[1], 0) / wsum).toFixed(2);
+          }
+          const hitRate = hits.length ? +(100 * hits.reduce((a, x) => a + x[0] * x[1], 0) / (hits.reduce((a, x) => a + x[1], 0) || 1)).toFixed(1) : null;
+          const alpha = Math.min(1, n / 18);
+          const effMae = alpha * mae + (1 - alpha) * spec.defMae;
+          const acc = Math.max(30, Math.min(99, +(100 - (mae / spec.scale) * 14).toFixed(1)));
+          const corr = (n >= 2 && cfg.bias_correction) ? +Math.max(-spec.clamp, Math.min(spec.clamp, alpha * kBias * bias)).toFixed(2) : 0;
+          rawW[m.id] = m.prior * Math.exp(-0.75 * (effMae / spec.scale));
+          statScores[m.id][sid] = {
+            stat: sid, label: spec.label, unit: spec.unit, model_id: m.id, short: m.short, name: m.name, color: m.color, resolution: m.resolution,
+            mae, rmse, bias, hit_rate: hitRate, brier_score: null, samples: n, bias_correction: corr, accuracy_score: acc, stat_weight: 0, weight_pct: 0
+          };
+        });
+        const wTot = Object.values(rawW).reduce((a, b) => a + b, 0) || 1;
+        const rows = STANDALONE_MODELS.map(m => {
+          const nw = rawW[m.id] / wTot;
+          statScores[m.id][sid].stat_weight = +nw.toFixed(4);
+          statScores[m.id][sid].weight_pct = +(nw * 100).toFixed(1);
+          if (Math.abs(statScores[m.id][sid].bias_correction) >= 0.05) activeCorr++;
+          return statScores[m.id][sid];
+        }).sort((a, b) => b.stat_weight - a.stat_weight);
+        statMatrix[sid] = rows;
+      });
+
+      // Build timeline & compute Learning Lift (Oracle vs Raw Avg)
+      const oraErrs = {}, rawErrs = {};
+      LOCAL_STAT_SPECS.forEach(s => { oraErrs[s.id] = []; rawErrs[s.id] = []; });
+      let liveOraCount = 0;
+
+      const timeline = keys.map(k => {
+        const v = JSON.parse(JSON.stringify(store.verifications[k]));
+        if (v.oracle_source === 'live') liveOraCount++;
+        if (!v.raw_avg) {
+          v.raw_avg = {}; v.errors.raw_avg = {};
+          LOCAL_STAT_SPECS.forEach(s => {
+            const vs = STANDALONE_MODELS.map(m => v.models?.[m.id]?.[s.id]).filter(x => x != null);
+            if (vs.length) {
+              const rv = s.id === 'wind_dir' ? ((circMeanDeg(vs.map(x => [x, 1])) + 360) % 360) : +(vs.reduce((a, b) => a + b, 0) / vs.length).toFixed(2);
+              v.raw_avg[s.id] = rv;
+              if (v.actual?.[s.id] != null) v.errors.raw_avg[s.id] = s.id === 'wind_dir' ? angDiffDeg(rv, v.actual[s.id]) : +(rv - v.actual[s.id]).toFixed(2);
+            }
+          });
+        }
+        if (!v.oracle) {
+          v.oracle = {}; v.errors.oracle = {};
+          LOCAL_STAT_SPECS.forEach(s => {
+            const pairs = [];
+            STANDALONE_MODELS.forEach(m => {
+              const mv = v.models?.[m.id]?.[s.id];
+              if (mv == null) return;
+              const ss = statScores[m.id][s.id];
+              let adj = s.id === 'wind_dir' ? (((mv - ss.bias_correction) % 360 + 360) % 360) : (mv - ss.bias_correction);
+              if (['wind','gust','rain'].includes(s.id)) adj = Math.max(0, adj);
+              if (['humidity','cloud'].includes(s.id)) adj = Math.max(0, Math.min(100, adj));
+              pairs.push([adj, ss.stat_weight]);
+            });
+            if (pairs.length) {
+              const wsum = pairs.reduce((a, p) => a + p[1], 0) || 1;
+              const ov = s.id === 'wind_dir' ? ((circMeanDeg(pairs) + 360) % 360) : +(pairs.reduce((a, p) => a + p[0] * p[1], 0) / wsum).toFixed(2);
+              v.oracle[s.id] = ov;
+              if (v.actual?.[s.id] != null) v.errors.oracle[s.id] = s.id === 'wind_dir' ? angDiffDeg(ov, v.actual[s.id]) : +(ov - v.actual[s.id]).toFixed(2);
+            }
+          });
+        }
+        LOCAL_STAT_SPECS.forEach(s => {
+          const oe = v.errors?.oracle?.[s.id], re = v.errors?.raw_avg?.[s.id];
+          if (oe != null && re != null) { oraErrs[s.id].push(Math.abs(oe)); rawErrs[s.id].push(Math.abs(re)); }
+        });
+        return v;
+      });
+
+      const liftRatios = [];
+      LOCAL_STAT_SPECS.forEach(spec => {
+        const sid = spec.id;
+        const rows = statMatrix[sid];
+        const champ = rows[0];
+        const oMae = oraErrs[sid].length ? +(oraErrs[sid].reduce((a, b) => a + b, 0) / oraErrs[sid].length).toFixed(2) : null;
+        const rMae = rawErrs[sid].length ? +(rawErrs[sid].reduce((a, b) => a + b, 0) / rawErrs[sid].length).toFixed(2) : null;
+        const lp = (oMae != null && rMae != null && rMae > 0.01) ? +(((rMae - oMae) / rMae) * 100).toFixed(1) : null;
+        if (lp != null) liftRatios.push(lp);
+        statChampions.push({
+          stat: sid, label: spec.label, unit: spec.unit,
+          samples: Math.max(...rows.map(r => r.samples), 0),
+          champion_id: champ.model_id, champion_short: champ.short, champion_color: champ.color,
+          champion_mae: champ.mae, champion_weight_pct: champ.weight_pct, champion_acc: champ.accuracy_score,
+          avg_bias: +(rows.reduce((a, r) => a + r.bias, 0) / rows.length).toFixed(2),
+          avg_correction: +(rows.reduce((a, r) => a + r.bias_correction, 0) / rows.length).toFixed(2),
+          oracle_mae: oMae, raw_mae: rMae, lift_pct: lp, hit_rate: champ.hit_rate, brier_score: null
+        });
+      });
+
+      // Composite leaderboard
+      const imp = { temp: 0.28, wind: 0.18, gust: 0.08, wind_dir: 0.06, rain: 0.18, humidity: 0.06, dew_point: 0.05, pressure: 0.07, cloud: 0.04 };
+      const lbRaw = STANDALONE_MODELS.map(m => {
+        const st = statScores[m.id];
+        let aNum = 0, aDen = 0, wNum = 0, wDen = 0;
+        Object.entries(imp).forEach(([sid, wt]) => {
+          const eWt = wt * (st[sid].samples > 0 ? 1 : 0.15);
+          aNum += st[sid].accuracy_score * eWt; aDen += eWt;
+          wNum += st[sid].stat_weight * eWt; wDen += eWt;
+        });
+        return {
+          model_id: m.id, short: m.short, name: m.name, agency: m.agency, resolution: m.resolution, color: m.color,
+          temp_mae: st.temp.mae, temp_bias: st.temp.bias, wind_mae: st.wind.mae, wind_bias: st.wind.bias, pressure_mae: st.pressure.mae,
+          samples: Math.max(...Object.values(st).map(x => x.samples), 0),
+          accuracy_score: +(aNum / (aDen || 1)).toFixed(1),
+          _rw: wNum / (wDen || 1)
+        };
+      });
+      const lbTot = lbRaw.reduce((a, x) => a + x._rw, 0) || 1;
+      const leaderboard = lbRaw.map(x => ({
+        ...x, skill_weight: +(x._rw / lbTot).toFixed(4), weight_pct: +(x._rw / lbTot * 100).toFixed(1)
+      })).sort((a, b) => b.skill_weight - a.skill_weight);
+      const top = leaderboard[0];
+
+      const oTemp = oraErrs.temp.length ? +(oraErrs.temp.reduce((a, b) => a + b, 0) / oraErrs.temp.length).toFixed(2) : null;
+      const rTemp = rawErrs.temp.length ? +(rawErrs.temp.reduce((a, b) => a + b, 0) / rawErrs.temp.length).toFixed(2) : null;
+      const oWind = oraErrs.wind.length ? +(oraErrs.wind.reduce((a, b) => a + b, 0) / oraErrs.wind.length).toFixed(2) : null;
+      const rWind = rawErrs.wind.length ? +(rawErrs.wind.reduce((a, b) => a + b, 0) / rawErrs.wind.length).toFixed(2) : null;
+
+      return {
+        statScores,
+        leaderboard,
+        payload: {
+          generated_utc: new Date().toISOString(),
+          location: loc,
+          days,
+          window_note: windowNote,
+          source_mode: 'local',
+          config: cfg,
+          stats_meta: LOCAL_STAT_SPECS.map(s => ({ id: s.id, label: s.label, unit: s.unit })),
+          models_meta: STANDALONE_MODELS,
+          summary: {
+            verified_hours: allKeys.length,
+            total_observations: store.obsCount || allKeys.length,
+            total_snapshots: store.snapCount || Object.keys(store.snapshots || {}).length * 6,
+            user_checkins: (store.checkins || []).length,
+            active_corrections: activeCorr,
+            top_model: top?.short || 'UKMO UKV',
+            top_model_acc: top?.accuracy_score ?? 85,
+            top_model_color: top?.color || '#38bdf8',
+            learning_lift: {
+              pct: liftRatios.length ? +(liftRatios.reduce((a, b) => a + b, 0) / liftRatios.length).toFixed(1) : 0,
+              mode: liveOraCount >= 3 ? 'live' : 'backtest',
+              live_oracle_samples: liveOraCount,
+              oracle_temp_mae: oTemp, raw_temp_mae: rTemp, oracle_wind_mae: oWind, raw_wind_mae: rWind
+            },
+            stat_champions: statChampions
+          },
+          stat_matrix: statMatrix,
+          timeline,
+          lead_decay: [],
+          recent_checkins: store.checkins || []
+        }
+      };
+    }
+
     async function fetchStandaloneWeather(loc) {
       const modelIds = STANDALONE_MODELS.map(m => m.id).join(',');
-      const omUrl = `https://api.open-meteo.com/v1/forecast?latitude=${loc.lat}&longitude=${loc.lon}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,apparent_temperature,precipitation,precipitation_probability,weather_code,pressure_msl,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,cape&minutely_15=precipitation,wind_speed_10m,wind_gusts_10m&forecast_minutely_15=12&daily=sunrise,sunset,uv_index_max&forecast_days=7&wind_speed_unit=kmh&temperature_unit=celsius&timezone=UTC&models=${modelIds}`;
+      const omUrl = `https://api.open-meteo.com/v1/forecast?latitude=${loc.lat}&longitude=${loc.lon}&hourly=temperature_2m,relative_humidity_2m,dew_point_2m,apparent_temperature,precipitation,precipitation_probability,weather_code,pressure_msl,cloud_cover,wind_speed_10m,wind_direction_10m,wind_gusts_10m,cape&minutely_15=precipitation,wind_speed_10m,wind_gusts_10m&forecast_minutely_15=12&daily=sunrise,sunset,uv_index_max&past_days=1&forecast_days=7&wind_speed_unit=kmh&temperature_unit=celsius&timezone=UTC&models=${modelIds}`;
       const marUrl = `https://marine-api.open-meteo.com/v1/marine?latitude=${loc.lat - 0.05}&longitude=${loc.lon + 0.02}&current=wave_height,wave_direction,wave_period,sea_surface_temperature&timezone=UTC`;
       const aqUrl = `https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${loc.lat}&longitude=${loc.lon}&current=european_aqi,pm10,pm2_5,uv_index&timezone=UTC`;
       const rvUrl = 'https://api.rainviewer.com/public/weather-maps.json';
@@ -2307,34 +2666,204 @@
         hasNative ? nativeFetchText(rssUrl).catch(() => '') : Promise.resolve('')
       ]);
 
+      // 1. Parse live stations FIRST so on-device Learning Engine can verify & anchor forecasts!
+      const stations = [];
+      if (Array.isArray(sc)) {
+        const seen = {};
+        sc.forEach(row => {
+          const lat = parseFloat(row.location?.latitude), lon = parseFloat(row.location?.longitude);
+          if (Number.isNaN(lat) || Number.isNaN(lon)) return;
+          const k = `${lat.toFixed(3)},${lon.toFixed(3)}`;
+          if (!seen[k]) {
+            const dKm = haversineKm(loc.lat, loc.lon, lat, lon);
+            const bDir = bearingDir(loc.lat, loc.lon, lat, lon);
+            seen[k] = { id: `SC-${row.location.id}`, type: 'citizen', type_label: 'Local Citizen Sensor', name: `Local Weather Node (${dKm} km ${bDir})`, lat, lon, distance_km: dKm, bearing_dir: bDir, temp_c: null, dew_point_c: null, humidity: null, pressure_hpa: null, pm25: null, pm10: null, observed_utc: row.timestamp };
+          }
+          (row.sensordatavalues || []).forEach(v => {
+            const n = parseFloat(v.value);
+            if (Number.isNaN(n)) return;
+            if (v.value_type === 'temperature' && n >= -35 && n <= 55) seen[k].temp_c = +n.toFixed(1);
+            if (v.value_type === 'humidity' && n >= 0 && n <= 100) seen[k].humidity = +n.toFixed(1);
+            if (v.value_type === 'pressure_at_sealevel' || v.value_type === 'pressure') {
+              const hpa = n > 2000 ? n / 100 : n;
+              if (hpa >= 920 && hpa <= 1070) seen[k].pressure_hpa = +hpa.toFixed(1);
+            }
+            if (v.value_type === 'P2') seen[k].pm25 = +n.toFixed(1);
+            if (v.value_type === 'P1') seen[k].pm10 = +n.toFixed(1);
+          });
+        });
+        Object.values(seen).forEach(s => {
+          if (s.temp_c != null && s.humidity != null) s.dew_point_c = calcDewPointC(s.temp_c, s.humidity);
+        });
+        stations.push(...Object.values(seen).filter(s => s.temp_c !== null || s.pm25 !== null));
+      }
+
+      try {
+        const metars = JSON.parse(metarTxt || '[]');
+        const seenIcao = new Set();
+        const dirs = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+        if (Array.isArray(metars)) {
+          metars.forEach(m => {
+            if (!m.icaoId || seenIcao.has(m.icaoId) || m.lat == null || m.lon == null) return;
+            seenIcao.add(m.icaoId);
+            const wd = typeof m.wdir === 'number' ? m.wdir : null;
+            const tc = m.temp ?? null, dp = m.dewp ?? null;
+            let rh = null;
+            if (tc != null && dp != null) {
+              rh = +Math.min(100, Math.max(0, 100 * Math.exp((17.625 * dp) / (243.04 + dp)) / Math.exp((17.625 * tc) / (243.04 + tc)))).toFixed(1);
+            }
+            const rawOb = m.rawOb || '', wxStr = m.wxString || '';
+            const [rainObs, estPr] = parseMetarPrecipJs(wxStr, rawOb);
+            stations.push({
+              id: m.icaoId, type: 'metar', type_label: 'Official METAR',
+              name: (m.name || m.icaoId).replace(')', ''), lat: m.lat, lon: m.lon,
+              distance_km: haversineKm(loc.lat, loc.lon, m.lat, m.lon),
+              bearing_dir: bearingDir(loc.lat, loc.lon, m.lat, m.lon),
+              temp_c: tc, dew_point_c: dp, humidity: rh,
+              wind_kmh: m.wspd != null ? +(m.wspd * 1.852).toFixed(1) : null,
+              gust_kmh: m.wgst != null ? +(m.wgst * 1.852).toFixed(1) : null,
+              wind_dir: wd, wind_compass: wd != null ? dirs[Math.floor(((wd + 11.25) % 360) / 22.5)] : '--',
+              pressure_hpa: m.altim ?? null, cloud_cover: parseMetarCloudJs(rawOb),
+              rain_observed: rainObs, precip_mm: estPr, wx_string: wxStr, raw: rawOb
+            });
+          });
+        }
+      } catch (_) {}
+      stations.sort((a, b) => a.distance_km - b.distance_km);
+
       const times = om.hourly.time;
       const nowIso = new Date().toISOString().slice(0, 13) + ':00';
       let startIdx = times.findIndex(t => t >= nowIso);
       if (startIdx < 0) startIdx = 0;
 
-      const wSum = STANDALONE_MODELS.reduce((a, m) => a + m.prior, 0);
-      const leaderboard = STANDALONE_MODELS.map(m => ({
-        model_id: m.id, short: m.short, name: m.name, agency: m.agency, resolution: m.resolution, color: m.color,
-        temp_mae: 1.1, temp_bias: 0, wind_mae: 4.5, pressure_mae: 1.0, samples: 0,
-        skill_weight: +(m.prior / wSum).toFixed(4), weight_pct: +(m.prior / wSum * 100).toFixed(1), accuracy_score: 85
-      }));
+      // 2. On-device Learning Cycle: assimilate ground truth, verify current hour, compute learned weights/biases
+      const localStore = loadLocalStore(loc);
+      const gt = assimilateStandaloneTruth(stations, localStore);
+      const hasAnyGt = gt.temp_c != null || gt.wind_kmh != null || gt.pressure_hpa != null || gt.humidity != null || gt.rain_observed != null;
+      if (hasAnyGt) {
+        const snap = localStore.snapshots[nowIso];
+        const actualObj = {
+          temp: gt.temp_c, wind: gt.wind_kmh, gust: gt.gust_kmh, wind_dir: gt.wind_dir,
+          rain: gt.precip_mm, rain_observed: gt.rain_observed, humidity: gt.humidity,
+          dew_point: gt.dew_point_c, pressure: gt.pressure_hpa, cloud: gt.cloud_cover
+        };
+        const shouldRecord = !localStore.verifications[nowIso] || gt.user_checkin_active;
+        if (shouldRecord) {
+          const mPreds = {};
+          const errs = {};
+          let leadH = 0.5;
+          if (snap?.issued_utc) {
+            leadH = Math.max(1, +((Date.now() - new Date(snap.issued_utc).getTime()) / 3600000).toFixed(1));
+          }
+          STANDALONE_MODELS.forEach(m => {
+            const sp = snap?.models?.[m.id];
+            const pObj = sp || {
+              temp: om.hourly[`temperature_2m_${m.id}`]?.[startIdx] ?? null,
+              wind: om.hourly[`wind_speed_10m_${m.id}`]?.[startIdx] ?? null,
+              gust: om.hourly[`wind_gusts_10m_${m.id}`]?.[startIdx] ?? null,
+              wind_dir: om.hourly[`wind_direction_10m_${m.id}`]?.[startIdx] ?? null,
+              rain: om.hourly[`precipitation_${m.id}`]?.[startIdx] ?? null,
+              rain_prob: om.hourly[`precipitation_probability_${m.id}`]?.[startIdx] ?? null,
+              humidity: om.hourly[`relative_humidity_2m_${m.id}`]?.[startIdx] ?? null,
+              dew_point: om.hourly[`dew_point_2m_${m.id}`]?.[startIdx] ?? null,
+              pressure: om.hourly[`pressure_msl_${m.id}`]?.[startIdx] ?? null,
+              cloud: om.hourly[`cloud_cover_${m.id}`]?.[startIdx] ?? null
+            };
+            mPreds[m.id] = pObj;
+            const me = {};
+            LOCAL_STAT_SPECS.forEach(s => {
+              if (pObj[s.id] != null && actualObj[s.id] != null) {
+                me[s.id] = s.id === 'wind_dir' ? angDiffDeg(pObj[s.id], actualObj[s.id]) : +(pObj[s.id] - actualObj[s.id]).toFixed(2);
+              }
+            });
+            if (actualObj.rain_observed != null && (pObj.rain != null || pObj.rain_prob != null)) {
+              const pWet = ((pObj.rain ?? 0) >= 0.15 || (pObj.rain_prob ?? 0) >= 50) ? 1 : 0;
+              me.rain_hit = pWet === actualObj.rain_observed ? 1 : 0;
+            }
+            errs[m.id] = me;
+          });
+          const verEntry = {
+            time_utc: nowIso, lead_hours: leadH, actual: actualObj, models: mPreds, errors: errs,
+            oracle: snap?.oracle || null, raw_avg: snap?.raw_avg || null, oracle_source: snap?.oracle ? 'live' : 'replay'
+          };
+          if (verEntry.oracle) {
+            verEntry.errors.oracle = {};
+            LOCAL_STAT_SPECS.forEach(s => {
+              if (verEntry.oracle[s.id] != null && actualObj[s.id] != null) {
+                verEntry.errors.oracle[s.id] = s.id === 'wind_dir' ? angDiffDeg(verEntry.oracle[s.id], actualObj[s.id]) : +(verEntry.oracle[s.id] - actualObj[s.id]).toFixed(2);
+              }
+            });
+          }
+          if (verEntry.raw_avg) {
+            verEntry.errors.raw_avg = {};
+            LOCAL_STAT_SPECS.forEach(s => {
+              if (verEntry.raw_avg[s.id] != null && actualObj[s.id] != null) {
+                verEntry.errors.raw_avg[s.id] = s.id === 'wind_dir' ? angDiffDeg(verEntry.raw_avg[s.id], actualObj[s.id]) : +(verEntry.raw_avg[s.id] - actualObj[s.id]).toFixed(2);
+              }
+            });
+          }
+          localStore.verifications[nowIso] = verEntry;
+          localStore.obsCount = (localStore.obsCount || 0) + 1;
+        }
+      }
+
+      const localLearn = computeLocalLearningPayload(loc, localStore, state.learningDays);
+      const leaderboard = localLearn.leaderboard;
+      const statScores = localLearn.statScores;
+      const lCfg = localStore.config;
+      const lbById = Object.fromEntries(leaderboard.map(x => [x.model_id, x]));
+
+      const getW = (mid, sid) => (lCfg.per_stat_weighting && sid && statScores[mid]?.[sid]?.stat_weight) ? statScores[mid][sid].stat_weight : (lbById[mid]?.skill_weight || 1 / 6);
+      const getBias = (mid, sid) => (lCfg.bias_correction && sid && statScores[mid]?.[sid]?.bias_correction) ? statScores[mid][sid].bias_correction : 0;
+
+      // Live anchor offset for temperature & pressure in standalone mode
+      let liveTempOff = 0, livePresOff = 0;
+      if (lCfg.live_anchoring && startIdx < times.length) {
+        const calc0 = (vname, sid) => {
+          let num = 0, den = 0;
+          STANDALONE_MODELS.forEach(m => {
+            const v = om.hourly[`${vname}_${m.id}`]?.[startIdx];
+            if (v != null) { const w = getW(m.id, sid); num += (v - getBias(m.id, sid)) * w; den += w; }
+          });
+          return den ? num / den : null;
+        };
+        const t0 = calc0('temperature_2m', 'temp');
+        const p0 = calc0('pressure_msl', 'pressure');
+        if (t0 != null && gt.temp_c != null) liveTempOff = +Math.max(-3.5, Math.min(3.5, gt.temp_c - t0)).toFixed(2);
+        if (p0 != null && gt.pressure_hpa != null) livePresOff = +Math.max(-5.0, Math.min(5.0, gt.pressure_hpa - p0)).toFixed(2);
+      }
 
       const hourly = [];
+      const issuedIso = new Date().toISOString().slice(0, 13) + ':00Z';
       for (let h = 0; h < Math.min(120, times.length - startIdx); h++) {
         const idx = startIdx + h;
-        const blend = (vname) => {
-          let num = 0, den = 0, vals = [], per = {};
+        const nudge = (lCfg.live_anchoring && h <= 6) ? Math.exp(-h / 2.5) : 0;
+        const blend = (vname, sid = null, minC = null, maxC = null) => {
+          let num = 0, den = 0, rNum = 0, rCnt = 0, vals = [], per = {};
           for (const m of STANDALONE_MODELS) {
             const v = om.hourly[`${vname}_${m.id}`]?.[idx];
             per[m.id] = v ?? null;
-            if (v !== null && v !== undefined) { num += v * m.prior; den += m.prior; vals.push(v); }
+            if (v !== null && v !== undefined) {
+              rNum += v; rCnt++;
+              let adj = v - getBias(m.id, sid);
+              if (minC !== null) adj = Math.max(minC, adj);
+              if (maxC !== null) adj = Math.min(maxC, adj);
+              const w = getW(m.id, sid);
+              num += adj * w; den += w; vals.push(adj);
+            }
           }
-          return { val: den ? +(num / den).toFixed(2) : null, vals, per };
+          let val = den ? +(num / den).toFixed(2) : null;
+          if (val !== null && minC !== null) val = Math.max(minC, val);
+          if (val !== null && maxC !== null) val = Math.min(maxC, val);
+          return { val, raw: rCnt ? +(rNum / rCnt).toFixed(2) : null, vals, per };
         };
-        const t = blend('temperature_2m'), fl = blend('apparent_temperature'), dw = blend('dew_point_2m');
-        const hu = blend('relative_humidity_2m'), pr = blend('pressure_msl'), rn = blend('precipitation');
-        const rp = blend('precipitation_probability'), cl = blend('cloud_cover'), wn = blend('wind_speed_10m');
-        const gs = blend('wind_gusts_10m'), cp = blend('cape'), wd = blend('wind_direction_10m');
+        const t = blend('temperature_2m', 'temp'), fl = blend('apparent_temperature', 'temp'), dw = blend('dew_point_2m', 'dew_point');
+        const hu = blend('relative_humidity_2m', 'humidity', 0, 100), pr = blend('pressure_msl', 'pressure'), rn = blend('precipitation', 'rain', 0, null);
+        const rp = blend('precipitation_probability', 'rain', 0, 100), cl = blend('cloud_cover', 'cloud', 0, 100), wn = blend('wind_speed_10m', 'wind', 0, null);
+        const gs = blend('wind_gusts_10m', 'gust', 0, null), cp = blend('cape', null, 0, null), wd = blend('wind_direction_10m', 'wind_dir');
+        const tFinal = t.val != null ? +(t.val + liveTempOff * nudge).toFixed(1) : null;
+        const flFinal = fl.val != null ? +(fl.val + liveTempOff * nudge).toFixed(1) : null;
+        const prFinal = pr.val != null ? +(pr.val + livePresOff * nudge).toFixed(1) : null;
         const code = om.hourly[`weather_code_ukmo_seamless`]?.[idx] ?? om.hourly[`weather_code_ecmwf_ifs025`]?.[idx] ?? 3;
         const spreadT = t.vals.length > 1 ? Math.sqrt(t.vals.reduce((a, v) => a + (v - t.val) ** 2, 0) / t.vals.length) : 0.4;
         const conf = Math.max(35, Math.min(97, Math.round(96 - spreadT * 11 - h * 0.12)));
@@ -2342,16 +2871,36 @@
         const compass = wd.val != null ? dirs[Math.floor(((wd.val + 11.25) % 360) / 22.5)] : '--';
         hourly.push({
           time_utc: times[idx], lead_h: h,
-          temp_c: t.val, temp_min_m: t.vals.length ? Math.min(...t.vals) : t.val, temp_max_m: t.vals.length ? Math.max(...t.vals) : t.val,
-          feels_like_c: fl.val, dew_point_c: dw.val, humidity: hu.val != null ? Math.round(hu.val) : null,
-          pressure_hpa: pr.val, precip_mm: rn.val || 0, precip_prob: Math.round(rp.val || 0), cloud_cover: Math.round(cl.val || 0),
+          temp_c: tFinal, temp_min_m: t.vals.length ? Math.min(...t.vals) : tFinal, temp_max_m: t.vals.length ? Math.max(...t.vals) : tFinal,
+          feels_like_c: flFinal, dew_point_c: dw.val, humidity: hu.val != null ? Math.round(hu.val) : null,
+          pressure_hpa: prFinal, precip_mm: rn.val || 0, precip_prob: Math.round(rp.val || 0), cloud_cover: Math.round(cl.val || 0),
           wind_kmh: wn.val, gust_kmh: gs.val, wind_dir: wd.val, wind_compass: compass, cape: Math.round(cp.val || 0),
           weather_code: code, condition: code >= 61 ? 'Rain' : (code >= 51 ? 'Drizzle' : (code >= 3 ? 'Overcast' : 'Partly Cloudy')),
           icon: code >= 95 ? 'storm' : (code >= 65 ? 'heavy-rain' : (code >= 61 ? 'rain' : (code >= 51 ? 'drizzle' : (code >= 3 ? 'cloudy' : (code >= 1 ? 'partly-cloudy' : 'clear'))))),
           confidence: conf, spread: { temp_c: +spreadT.toFixed(2), precip_mm: 0, wind_kmh: 0 },
           models: { temp_c: t.per, precip_mm: rn.per, wind_kmh: wn.per, pressure_hpa: pr.per }
         });
+
+        // Save next 24h forecast snapshots to localStorage for future multi-hour verification
+        if (h >= 1 && h <= 24 && !localStore.snapshots[times[idx]]) {
+          const mSnaps = {};
+          STANDALONE_MODELS.forEach(m => {
+            mSnaps[m.id] = {
+              temp: t.per[m.id], wind: wn.per[m.id], gust: gs.per[m.id], wind_dir: wd.per[m.id],
+              rain: rn.per[m.id], rain_prob: rp.per[m.id], humidity: hu.per[m.id],
+              dew_point: dw.per[m.id], pressure: pr.per[m.id], cloud: cl.per[m.id]
+            };
+          });
+          localStore.snapshots[times[idx]] = {
+            issued_utc: issuedIso,
+            models: mSnaps,
+            oracle: { temp: tFinal, wind: wn.val, gust: gs.val, wind_dir: wd.val, rain: rn.val || 0, humidity: hu.val, dew_point: dw.val, pressure: prFinal, cloud: cl.val },
+            raw_avg: { temp: t.raw, wind: wn.raw, gust: gs.raw, wind_dir: wd.raw, rain: rn.raw || 0, humidity: hu.raw, dew_point: dw.raw, pressure: pr.raw, cloud: cl.raw }
+          };
+          localStore.snapCount = (localStore.snapCount || 0) + 6;
+        }
       }
+      saveLocalStore(loc, localStore);
 
       // Daily summary
       const byDay = {};
@@ -2368,52 +2917,6 @@
         condition: hrs[Math.floor(hrs.length / 2)].condition,
         icon: hrs.some(x => x.precip_mm >= 0.4) ? 'rain' : hrs[Math.floor(hrs.length / 2)].icon
       }));
-
-      const stations = [];
-      if (Array.isArray(sc)) {
-        const seen = {};
-        sc.forEach(row => {
-          const lat = parseFloat(row.location?.latitude), lon = parseFloat(row.location?.longitude);
-          if (Number.isNaN(lat)) return;
-          const k = `${lat.toFixed(3)},${lon.toFixed(3)}`;
-          if (!seen[k]) {
-            seen[k] = { id: `SC-${row.location.id}`, type: 'citizen', type_label: 'Local Citizen Sensor', name: 'Swansea Local Sensor', lat, lon, distance_km: 6.0, bearing_dir: 'E', temp_c: null, humidity: null, pm25: null, pm10: null, observed_utc: row.timestamp };
-          }
-          (row.sensordatavalues || []).forEach(v => {
-            if (v.value_type === 'temperature') seen[k].temp_c = +parseFloat(v.value).toFixed(1);
-            if (v.value_type === 'humidity') seen[k].humidity = +parseFloat(v.value).toFixed(1);
-            if (v.value_type === 'P2') seen[k].pm25 = +parseFloat(v.value).toFixed(1);
-            if (v.value_type === 'P1') seen[k].pm10 = +parseFloat(v.value).toFixed(1);
-          });
-        });
-        stations.push(...Object.values(seen).filter(s => s.temp_c !== null || s.pm25 !== null));
-      }
-
-      // Parse live METARs & Met Office RSS when fetched via native Android Java bridge
-      try {
-        const metars = JSON.parse(metarTxt || '[]');
-        const seenIcao = new Set();
-        const dirs = ['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
-        if (Array.isArray(metars)) {
-          metars.forEach(m => {
-            if (!m.icaoId || seenIcao.has(m.icaoId) || m.lat == null || m.lon == null) return;
-            seenIcao.add(m.icaoId);
-            const wd = typeof m.wdir === 'number' ? m.wdir : null;
-            stations.push({
-              id: m.icaoId, type: 'metar', type_label: 'Official METAR',
-              name: (m.name || m.icaoId).replace(')', ''), lat: m.lat, lon: m.lon,
-              distance_km: haversineKm(loc.lat, loc.lon, m.lat, m.lon),
-              bearing_dir: bearingDir(loc.lat, loc.lon, m.lat, m.lon),
-              temp_c: m.temp ?? null, humidity: null,
-              wind_kmh: m.wspd != null ? +(m.wspd * 1.852).toFixed(1) : null,
-              gust_kmh: m.wgst != null ? +(m.wgst * 1.852).toFixed(1) : null,
-              wind_dir: wd, wind_compass: wd != null ? dirs[Math.floor(((wd + 11.25) % 360) / 22.5)] : '--',
-              pressure_hpa: m.altim ?? null, wx_string: m.wxString || '', raw: m.rawOb || ''
-            });
-          });
-        }
-      } catch (_) {}
-      stations.sort((a, b) => a.distance_km - b.distance_km);
 
       const warnings = [];
       if (rssTxt) {
@@ -2522,8 +3025,9 @@
 
       return {
         meta: { generated_utc: new Date().toISOString(), location: loc, models_active: 6, stations_active: stations.length, lan_url: state.serverUrl || 'Not connected to PC' },
-        current: { ...hourly[0], live_anchored: false, live_temp_offset_c: 0 },
-        ground_truth: { station_counts: { temp: stations.length } },
+        current: { ...hourly[0], live_anchored: gt.temp_c != null && lCfg.live_anchoring, live_temp_offset_c: liveTempOff },
+        ground_truth: gt,
+        local_learning: localLearn.payload,
         briefing: {
           headline: `${hourly[0].condition} in ${loc.name} (Standalone Mode)`,
           bullets: [
@@ -4003,48 +4507,42 @@
     }
 
     async function loadLearningCenter() {
-      try {
-        if (state.mode === 'server') {
-          const resp = await fetch(`${apiBase()}/api/learning?days=${state.learningDays}`);
+      if (state.mode === 'server') {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 10000);
+        try {
+          const resp = await fetch(`${apiBase()}/api/learning?days=${state.learningDays}`, { signal: ctrl.signal });
+          clearTimeout(t);
           if (resp.ok) {
             state.learningData = await resp.json();
             try { localStorage.setItem('wo_learning_cache', JSON.stringify(state.learningData)); } catch (_) {}
             renderLearningCenter();
             return;
           }
-        }
-      } catch (_) {}
+        } catch (_) { clearTimeout(t); }
+      }
 
-      // Fallback to cached PC Learning Centre data when in Standalone Mode
+      // On-Device Standalone Learning Engine (works natively in Android APK & GitHub Mirror!)
       try {
+        const loc = state.data?.meta?.location || state.standaloneLoc || DEFAULT_LOC;
+        const localStore = loadLocalStore(loc);
+        const localRes = computeLocalLearningPayload(loc, localStore, state.learningDays);
+        if (localRes.payload.summary.verified_hours > 0) {
+          state.learningData = localRes.payload;
+          renderLearningCenter();
+          return;
+        }
+        // If no local verifications yet, check if we have a cached PC snapshot
         const cached = localStorage.getItem('wo_learning_cache');
         if (cached) {
           state.learningData = JSON.parse(cached);
           renderLearningCenter();
           return;
         }
+        state.learningData = localRes.payload;
+        renderLearningCenter();
+        return;
       } catch (_) {}
-
-      // Empty standalone placeholder
-      state.learningData = {
-        config: { per_stat_weighting: true, bias_correction: true, live_anchoring: true, strength: 'balanced', lookback_days: 14 },
-        models_meta: STANDALONE_MODELS,
-        summary: {
-          verified_hours: 0, total_observations: 0, total_snapshots: 0, user_checkins: 0,
-          active_corrections: 0, top_model: 'UKMO UKV', top_model_acc: 85, top_model_color: '#38bdf8',
-          learning_lift: { pct: 0, mode: 'backtest', live_oracle_samples: 0 },
-          stat_champions: LEARN_STAT_META.map(s => ({
-            stat: s.id, label: s.label, unit: statUnitLabel(s.id), samples: 0,
-            champion_id: 'ukmo_seamless', champion_short: 'UKMO UKV', champion_color: '#38bdf8',
-            champion_mae: 0, champion_weight_pct: 20.2, champion_acc: 85, avg_bias: 0, avg_correction: 0
-          }))
-        },
-        stat_matrix: {},
-        timeline: [],
-        lead_decay: [],
-        recent_checkins: []
-      };
-      renderLearningCenter();
     }
 
     function setLearningDays(days, btn) {
@@ -4079,10 +4577,15 @@
       // Mode badge
       const badge = document.getElementById('learnModeBadge');
       if (state.mode === 'server') {
-        badge.textContent = `SQLite Live · ${sum.verified_hours || 0}h verified`;
+        badge.textContent = ld.window_note
+          ? `SQLite Live · ${ld.window_note}`
+          : `SQLite Live · ${sum.verified_hours || 0}h verified`;
         badge.className = 'hour-conf';
+      } else if (ld.source_mode === 'local') {
+        badge.textContent = `On-Device Learning · ${sum.verified_hours || 0}h verified`;
+        badge.className = sum.verified_hours ? 'hour-conf' : 'hour-conf mid';
       } else {
-        badge.textContent = sum.verified_hours ? `Cached from PC (${sum.verified_hours}h)` : 'Connect PC Engine for SQLite';
+        badge.textContent = sum.verified_hours ? `Cached from PC (${sum.verified_hours}h)` : 'On-Device Learning Ready';
         badge.className = 'hour-conf mid';
       }
 
@@ -4568,10 +5071,6 @@
     }
 
     async function toggleLearningBool(key) {
-      if (state.mode !== 'server') {
-        document.getElementById('cfgSavedBadge').textContent = 'PC Engine required to edit';
-        return;
-      }
       const cur = !!(state.learningData?.config?.[key]);
       await setLearningConfigVal(key, !cur);
     }
@@ -4579,7 +5078,12 @@
     async function setLearningConfigVal(key, val) {
       const badge = document.getElementById('cfgSavedBadge');
       if (state.mode !== 'server') {
-        badge.textContent = 'Connect to PC Engine';
+        const loc = state.data?.meta?.location || state.standaloneLoc || DEFAULT_LOC;
+        const store = loadLocalStore(loc);
+        store.config[key] = val;
+        saveLocalStore(loc, store);
+        badge.textContent = 'Saved On-Device ✓';
+        await loadWeather(true);
         return;
       }
       badge.textContent = 'Recalibrating…';
@@ -4607,12 +5111,12 @@
 
     async function runVerificationNow() {
       const btn = document.getElementById('verifyNowBtn');
-      if (state.mode !== 'server') {
-        loadLearningCenter();
-        return;
-      }
       btn.classList.add('spinning');
       try {
+        if (state.mode !== 'server') {
+          await loadWeather(true);
+          return;
+        }
         const resp = await fetch(`${apiBase()}/api/learning/verify?days=${state.learningDays}`, { method: 'POST' });
         if (resp.ok) {
           const out = await resp.json();
@@ -4639,11 +5143,6 @@
     async function submitLearningCheckin() {
       const statusEl = document.getElementById('ciStatusMsg');
       const btn = document.getElementById('ciSubmitBtn');
-      if (state.mode !== 'server') {
-        statusEl.textContent = 'Connect to PC WeatherOracle Engine over Wi-Fi to save ground truth to SQLite.';
-        statusEl.style.color = '#fbbf24';
-        return;
-      }
 
       const numVal = id => {
         const v = document.getElementById(id)?.value?.trim();
@@ -4689,6 +5188,45 @@
       statusEl.textContent = 'Logging ground truth & recalibrating models…';
       statusEl.style.color = 'var(--accent)';
       try {
+        if (state.mode !== 'server') {
+          // On-Device Standalone Check-in
+          const loc = state.data?.meta?.location || state.standaloneLoc || DEFAULT_LOC;
+          const store = loadLocalStore(loc);
+          let rainObs = null;
+          let precipVal = payload.precip_mm;
+          if (payload.rain_state && payload.rain_state in LOCAL_RAIN_MM) {
+            rainObs = payload.rain_state === 'dry' ? 0 : 1;
+            if (precipVal === null) precipVal = LOCAL_RAIN_MM[payload.rain_state];
+          } else if (precipVal !== null) {
+            rainObs = precipVal >= 0.1 ? 1 : 0;
+          }
+          store.checkins.unshift({
+            id: Date.now(),
+            ts_utc: new Date().toISOString(),
+            temp_c: payload.temp_c,
+            wind_kmh: payload.wind_kmh,
+            gust_kmh: payload.gust_kmh,
+            wind_dir: payload.wind_dir,
+            humidity: payload.humidity,
+            dew_point_c: calcDewPointC(payload.temp_c, payload.humidity),
+            pressure_hpa: payload.pressure_hpa,
+            cloud_cover: payload.cloud_cover,
+            precip_mm: precipVal,
+            rain_observed: rainObs,
+            notes: payload.notes
+          });
+          saveLocalStore(loc, store);
+          state.checkinRainState = null;
+          document.querySelectorAll('#checkinRainBtns button').forEach(b => b.classList.remove('active'));
+          ['ciTemp','ciWind','ciGust','ciWindDir','ciHum','ciPres','ciCloud','ciRainMm','ciNotes'].forEach(id => {
+            const el = document.getElementById(id); if (el) el.value = '';
+          });
+          await loadWeather(true);
+          statusEl.textContent = '✓ Logged on device! Models verified & recalibrated.';
+          statusEl.style.color = '#34d399';
+          return;
+        }
+
         const resp = await fetch(`${apiBase()}/api/learning/checkin`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -4701,7 +5239,6 @@
           state.learningData = out.learning;
           try { localStorage.setItem('wo_learning_cache', JSON.stringify(out.learning)); } catch (_) {}
         }
-        // Reset inputs
         state.checkinRainState = null;
         document.querySelectorAll('#checkinRainBtns button').forEach(b => b.classList.remove('active'));
         ['ciTemp','ciWind','ciGust','ciWindDir','ciHum','ciPres','ciCloud','ciRainMm','ciNotes'].forEach(id => {
